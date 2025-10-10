@@ -607,11 +607,39 @@ class SRDatasetNPZ(Dataset):
         return hr_tensor
 
 
+def save_ckpt(path, model, optimizer, epoch, best_val_loss, train_losses, val_losses):
+    torch.save({
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "epoch": epoch,
+        "best_val_loss": best_val_loss,
+        "train_losses": train_losses,
+        "val_losses": val_losses
+    }, path)
 
-def train():
+def load_ckpt(path, model, optimizer, device):
+    ckpt = torch.load(path, map_location=device)
+    model.load_state_dict(ckpt["model"])
+    optimizer.load_state_dict(ckpt["optimizer"])
+    start_epoch = ckpt.get("epoch", -1) + 1
+    best_val_loss = ckpt.get("best_val_loss", float('inf'))
+    train_losses = ckpt.get("train_losses", [])
+    val_losses = ckpt.get("val_losses", [])
+    return start_epoch, best_val_loss, train_losses, val_losses
+
+
+def train(blocksize, subrate,NPZ_PATH, resume=False):
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    train_set = SRDatasetNPZ(NPZ_PATH, train=True, split_ratio=0.9)
+    val_set = SRDatasetNPZ(NPZ_PATH, train=False, split_ratio=0.9)
+    ckpt_path = fr'CS_ACmix_netdata_save/last_ckpt_{subrate:g}.pth'
+    best_path_div2k = fr'CS_ACmix_netdata_save/best_model_div2k_{subrate:g}.pth'
+    os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
+    train_loader  = DataLoader(train_set, batch_size=20, shuffle=True)
+    val_loader = DataLoader(val_set,   batch_size=20, shuffle=False)
     model=ACmix_CSnet(
-        block_size=30,
-        subrate=0.1,
+        block_size=blocksize,
+        subrate=subrate,
         feat=96,
         stages=6,
         blocks_per_stage=3,
@@ -623,7 +651,7 @@ def train():
         dc_tau=0.5,
         learnable_tau=True,
         acmix_impl="simple"  # "paper" 或 "simple"
-    )
+    ).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=2e-4,  # 学习率
@@ -631,7 +659,129 @@ def train():
         weight_decay=1e-3  # 权重衰减
     )
 
-
+    criterion2 = nn.MSELoss()
     criterion = CSNetLoss(lambda_consistency=0.01, tv_weight=0.0).to(device)
+    # --- 训练配置 ---
+    num_epochs = 500
+    best_val_loss = float('inf')
+    train_losses, val_losses= [], []
+    start_epoch = 0
+
+    # --- 恢复训练 ---
+    if resume and os.path.exists(ckpt_path):
+        start_epoch, best_val_loss, train_losses, val_losses= load_ckpt(ckpt_path, model, optimizer, device)
+        print(f"🔁 Resumed from epoch {start_epoch},best_val_loss_set14={best_val_loss_set14:.6f},best_val_loss_urban100={best_val_loss_urban100:.6f}")
+
+    # --- 训练循环 ---
+    try:
+        for epoch in range(start_epoch, num_epochs):
+            model.train()
+            train_loss = 0.0
+            for x_gt in tqdm(train_loader, desc=f"Epoch {epoch + 1}/{num_epochs} [Train]"):
+
+                x_gt = x_gt.to(device, non_blocking=True)  # (B,1,H,W)
+
+                # 关键：用当前 Φ 生成“目标测量”y，但不让梯度穿过去
+                # 注意要与网络内部一致 -> 先 pad 到 block_size 的倍数
+                x_pad, _ = pad_to_multiple(x_gt, model.block)
+                with torch.no_grad():
+                    y_meas = model.sampling.phi(x_pad)  # (B,M,H/B,W/B)
+
+                    # 显式把 y 交给 forward：DC 和一致性都会用它
+                x_hat, aux = model(x_gt, y_meas=y_meas)
+
+                loss, parts = criterion(x_hat, x_gt, aux)  # L = L1(x_hat,x_gt) + λ*L1(Φ(x_hat_full), y_meas)
+
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                optimizer.step()
+                train_loss+=criterion2(x_gt,x_hat).item()
+                # hr = hr.to(device)
+                # output = model(hr)
+                # loss = criterion(output, hr)
+                #
+                # optimizer.zero_grad()
+                # loss.backward()
+                # optimizer.step()
+                # train_loss += loss.item()
+
+            avg_train_loss = train_loss / max(1, len(train_loader))
+            train_losses.append(avg_train_loss)
+
+            # 验证
+            model.eval()
+            val_loss = 0.0
+            with torch.no_grad():
+                for  hr in tqdm(val_loader, desc=f"Epoch {epoch + 1}/{num_epochs} [Val set14]",leave=False):
+                     hr = hr.to(device)
+                     output,part222 = model(hr)
+                     val_loss += criterion2(output, hr).item()
+            avg_val_loss = val_loss / max(1, len(val_loader))
+            val_losses.append(avg_val_loss)
+
+            # print(f"✅ Epoch {epoch + 1} | Train Loss: {avg_train_loss:.6f} | Val Loss set14: {avg_val_loss_set14:.6f}")
+
+            # 保存 best
+            if avg_val_loss < best_val_loss:
+                best_val_loss = avg_val_loss
+                torch.save(model.state_dict(), best_path_div2k)
+                print(f"💾 Best model set14 saved at epoch {epoch + 1},best val set14: {best_val_loss_set14 }")
+
+            save_ckpt(ckpt_path, model, optimizer, epoch, best_val_loss,train_losses, val_losses)
+
+    except KeyboardInterrupt:
+        # 中断也保存一次
+        save_ckpt(ckpt_path, model, optimizer, epoch,best_val_loss, train_losses, val_losses)
+        print("\n🛑 Interrupted. Last checkpoint saved.")
+    plt.figure(figsize=(12, 5))
+
+    # --- 子图1：原始 MSE Loss 曲线 ---
+    plt.subplot(1, 2, 1)
+    plt.plot(range(1, len(train_losses) + 1), train_losses, label='Train Loss')
+    plt.plot(range(1, len(val_losses) + 1), val_losses, label='Val_set14 Loss', linestyle='--')
+
+    plt.xlabel('Epoch')
+    plt.ylabel('MSE Loss')
+    plt.title('Train vs Val Loss')
+    plt.legend()
+    plt.grid(True)
+
+    # --- 子图2：PSNR 曲线 (10 * log10(1/x)) ---
+    plt.subplot(1, 2, 2)
+    # 计算 PSNR（避免除以0，用 np.clip 限制最小值）
+    train_psnr = 10 * np.log10(1 / np.clip(train_losses, 1e-10, None))
+    val_psnr = 10 * np.log10(1 / np.clip(val_losses, 1e-10, None))
+
+    plt.plot(range(1, len(train_psnr) + 1), train_psnr, label='Train PSNR')
+    plt.plot(range(1, len(val_psnr) + 1), val_psnr, label='Val_set14 PSNR', linestyle='--')
+
+    plt.xlabel('Epoch')
+    plt.ylabel('PSNR (dB)')
+    plt.title('Train vs Val PSNR')
+    plt.legend()
+    plt.grid(True)
+
+
+
+    # 调整布局并保存
+    plt.tight_layout()
+    plt.savefig(fr"CS_ACmix_netdata_save/loss_and_psnr_curves_{subrate:g}.png")
+    plt.show()
+
+    all_data = np.column_stack([
+        range(1, len(train_losses) + 1),
+        train_losses,
+        val_losses,
+        train_psnr,
+        val_psnr
+    ])
+
+    # 保存到 NPY
+    np.save(fr"CS_ACmix_netdata_save/loss_and_psnr_data_{subrate:g}.npy", all_data)
+    print("数据已保存为 loss_psnr_data.npy")
+if __name__ == "__main__":
+    train(blocksize=30, subrate=0.1,NPZ_PATH=r'train_val_data/dataset_train_90_90_40000_DIV2K.npz', resume=True)
+
+
 
 
